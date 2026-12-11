@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (QApplication, QDialog, QVBoxLayout, QHBoxLayout, 
     QHeaderView, QAbstractItemView, QCheckBox, QGroupBox, QGraphicsItem)
 from actions import Drive, LineTrack, TrackToIntersection, Program, to_pybricks
 from planner import (Pose, generate_navigation_alternatives, calculate_end_pose,
-                     evaluate_candidate, estimate_execution_time)
+                     evaluate_candidate, estimate_execution_time, score_candidate)
 import math
 import numpy as np
 from collision import CollisionChecker, Obstacle, transform_polygon
@@ -128,6 +128,21 @@ def open_planner(window):
     weight_row = QHBoxLayout(); weight_row.addWidget(QLabel('Reliability weighting'))
     reliability_weight = QDoubleSpinBox(); reliability_weight.setRange(0, 5); reliability_weight.setSingleStep(0.25); reliability_weight.setDecimals(2); reliability_weight.setValue(1.0)
     weight_row.addWidget(reliability_weight); rl.addLayout(weight_row)
+    accuracy_box = QGroupBox('Destination accuracy requirements (experimental)')
+    accuracy_row = QHBoxLayout(accuracy_box)
+    accuracy_row.addWidget(QLabel('Position 1σ ≤'))
+    pos_tolerance = QDoubleSpinBox(); pos_tolerance.setRange(1, 250)
+    pos_tolerance.setValue(20); pos_tolerance.setDecimals(1)
+    pos_tolerance.setSuffix(' mm'); pos_tolerance.setToolTip(
+        'Planning threshold for predicted radial position standard deviation; not a guarantee.')
+    accuracy_row.addWidget(pos_tolerance)
+    accuracy_row.addWidget(QLabel('Heading 1σ ≤'))
+    heading_tolerance = QDoubleSpinBox(); heading_tolerance.setRange(0.1, 45)
+    heading_tolerance.setValue(2); heading_tolerance.setDecimals(1)
+    heading_tolerance.setSuffix('°'); heading_tolerance.setToolTip(
+        'Planning threshold for predicted heading standard deviation; not a guarantee.')
+    accuracy_row.addWidget(heading_tolerance)
+    rl.addWidget(accuracy_box)
     filters = QHBoxLayout(); filters.addWidget(QLabel('Show:')); filter_box = QComboBox(); filter_box.addItems(['All routes','Non-tracking only','Hybrid only']); filters.addWidget(filter_box,1); rl.addLayout(filters)
     status = QLabel('Pick a destination to begin.'); status.setWordWrap(True); rl.addWidget(status)
     table = QTableWidget(0,7); table.setHorizontalHeaderLabels(['Route','Time (s)','Track (mm)','Actions','Pos σ (mm)','Heading σ','Cost'])
@@ -192,8 +207,24 @@ def open_planner(window):
         cost, seconds, actions, track, label = visible[idx]
         redraw(actions); editor.setPlainText(to_pybricks(Program(actions)))
         end = calculate_end_pose(start,actions,scale)
-        unc = predict_route_uncertainty(start, actions).final
-        summary.setText(f'{label} · {seconds:.2f} s estimated · {track:.0f} mm tracking · arrival heading {end.heading:.1f}° · estimated σ position {math.hypot(unc.forward_mm,unc.lateral_mm):.1f} mm, heading {unc.heading_deg:.2f}°' + (' · junction stop: predicted position only' if any(isinstance(a, TrackToIntersection) for a in actions) else ''))
+        score = score_candidate(start, actions, canvas.robot, scale,
+            prefer_line_tracking=preference.isChecked(),
+            use_uncertainty=reliability.isChecked(),
+            uncertainty_weight_s=reliability_weight.value(),
+            position_tolerance_mm=pos_tolerance.value(),
+            heading_tolerance_deg=heading_tolerance.value())
+        target_note = ('Meets both predicted 1σ thresholds' if score.within_target
+                       else 'Exceeds at least one predicted 1σ threshold')
+        summary.setText(
+            f'{label} · arrival {end.heading:.1f}° · {target_note} '
+            f'(position {score.position_sigma_mm:.1f}/{pos_tolerance.value():.1f} mm, '
+            f'heading {score.heading_sigma_deg:.2f}/{heading_tolerance.value():.1f}°). '
+            f'Cost {score.cost_s:.2f} = time {score.time_s:.2f} '
+            f'+ complexity {score.complexity_s:.2f} '
+            f'+ uncertainty {score.uncertainty_s:.2f} '
+            f'- line bonus {score.line_bonus_s:.2f} s-equivalent.'
+            + (' Intersection stop is nominal.' if any(
+                isinstance(a, TrackToIntersection) for a in actions) else ''))
         apply.setEnabled(bool(actions)); copy_btn.setEnabled(True)
 
     def populate(*_):
@@ -244,6 +275,8 @@ def open_planner(window):
                 collision_checker=checker,max_pairs=budget.currentData(),
                 prefer_line_tracking=preference.isChecked(),
                 use_uncertainty=reliability.isChecked(), uncertainty_weight_s=reliability_weight.value(),
+                position_tolerance_mm=pos_tolerance.value(),
+                heading_tolerance_deg=heading_tolerance.value(),
                 sensor_aware=True,line_width_mm=line_width.value(),
                 edge_validator=validator if raster.isChecked() else None)
             choices.clear()
@@ -252,7 +285,9 @@ def open_planner(window):
                 choices.append((evaluate_candidate(start,actions,canvas.robot,scale,
                                                prefer_line_tracking=preference.isChecked(),
                                                use_uncertainty=reliability.isChecked(),
-                                               uncertainty_weight_s=reliability_weight.value()),
+                                               uncertainty_weight_s=reliability_weight.value(),
+                                               position_tolerance_mm=pos_tolerance.value(),
+                                               heading_tolerance_deg=heading_tolerance.value()),
                                 estimate_execution_time(actions,canvas.robot),actions,track,label))
             counts={name:sum(1 for c in choices if c[4]==name) for name in ('Forward','Reverse','L-shaped','Detour','Line-augmented','Intersection track','Junction corner','Opportunistic track','Hybrid','Shortcut')}
             if choices:
@@ -297,7 +332,7 @@ def open_planner(window):
     auto.toggled.connect(lambda on: timer.start() if on and not choices else timer.stop())
     filter_box.currentIndexChanged.connect(populate); table.itemSelectionChanged.connect(display)
     for control in (check,movable,raster,preference,reliability): control.toggled.connect(invalidate)
-    for control in (margin,line_width,reliability_weight): control.valueChanged.connect(invalidate)
+    for control in (margin,line_width,reliability_weight,pos_tolerance,heading_tolerance): control.valueChanged.connect(invalidate)
     generate.clicked.connect(run); timer.timeout.connect(run); apply.clicked.connect(commit); close.clicked.connect(dialog.reject)
     copy_btn.clicked.connect(lambda: QApplication.clipboard().setText(editor.toPlainText()))
     invalidate(); QTimer.singleShot(0,fit_map); dialog.exec()

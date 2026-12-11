@@ -157,37 +157,98 @@ def estimate_execution_time(actions, robot, drive_motor_dps=600.0, turn_motor_dp
     return total_time
 
 
+@dataclass(frozen=True)
+class RouteCostBreakdown:
+    """Transparent heuristic scores. They are NOT success probabilities."""
+    time_s: float
+    complexity_s: float
+    uncertainty_s: float
+    line_bonus_s: float
+    position_sigma_mm: float
+    heading_sigma_deg: float
+    position_ratio: float
+    heading_ratio: float
+    cost_s: float
+
+    @property
+    def within_target(self):
+        """Whether the predicted 1-sigma values meet the configured thresholds."""
+        return self.position_ratio <= 1.0 and self.heading_ratio <= 1.0
+
+
+def score_candidate(start, actions, robot, pixels_per_mm,
+                    prefer_line_tracking=False, line_preference_s=1.8,
+                    use_uncertainty=False, uncertainty_weight_s=1.0,
+                    simplicity_weight_s=0.18, uncertainty_params=None,
+                    position_tolerance_mm=20.0, heading_tolerance_deg=2.0,
+                    non_cardinal_turn_penalty_s=0.45):
+    """One common source of truth for ranking and GUI explanations.
+
+    Target tolerances are user-defined *1-sigma planning thresholds*, NOT
+    physical guarantees or empirically estimated task-success probabilities.
+    With uncertainty ON, use the target-normalised squared final error instead
+    of rewarding line distance. Complexity is independently penalised.
+    """
+    if not math.isfinite(position_tolerance_mm) or position_tolerance_mm <= 0:
+        raise ValueError('Position tolerance must be positive and finite')
+    if not math.isfinite(heading_tolerance_deg) or heading_tolerance_deg <= 0:
+        raise ValueError('Heading tolerance must be positive and finite')
+    if not math.isfinite(uncertainty_weight_s) or uncertainty_weight_s < 0:
+        raise ValueError('Uncertainty weight must be finite and nonnegative')
+    if not math.isfinite(simplicity_weight_s) or simplicity_weight_s < 0:
+        raise ValueError('Simplicity weight must be finite and nonnegative')
+    if not math.isfinite(non_cardinal_turn_penalty_s) or non_cardinal_turn_penalty_s < 0:
+        raise ValueError('Non-cardinal turn penalty must be finite and nonnegative')
+    time_s = estimate_execution_time(actions, robot)
+    # This is a SMALL usability preference, not a claim that 90-degree gyro
+    # turns are physically more accurate.  A 70-degree turn is still legal.
+    # 0, 90, 180, 270... are treated equally; near-cardinal gets a soft cost.
+    awkward_turns = sum(min(1.0, abs(abs(a.angle) % 90.0 - 90.0 *
+                          round(abs(a.angle) % 90.0 / 90.0)) / 20.0)
+                        for a in actions if isinstance(a, Turn))
+    complexity_s = (simplicity_weight_s * max(0, len(actions) - 4)
+                    + non_cardinal_turn_penalty_s * awkward_turns)
+    from uncertainty import predict_route_uncertainty, UncertaintyParameters
+    predicted = predict_route_uncertainty(start, actions,
+                                          uncertainty_params or UncertaintyParameters())
+    final = predicted.final
+    position_sigma = math.hypot(final.forward_mm, final.lateral_mm)
+    heading_sigma = final.heading_deg
+    pos_ratio = position_sigma / position_tolerance_mm
+    head_ratio = heading_sigma / heading_tolerance_deg
+    uncertainty_s = 0.0
+    line_bonus_s = 0.0
+    if use_uncertainty:
+        # Smooth penalty: tighter task tolerances meaningfully change ranking.
+        # Peak uncertainty remains a modest secondary factor (not task success).
+        peak_ratio = (predicted.peak_position_mm / (2 * position_tolerance_mm)
+                      + predicted.peak_heading_deg / (2 * heading_tolerance_deg))
+        uncertainty_s = uncertainty_weight_s * (pos_ratio ** 2 + head_ratio ** 2
+                                                 + 0.075 * peak_ratio)
+    elif prefer_line_tracking:
+        useful = [abs(a.distance) for a in actions
+                  if isinstance(a, LineTrack) and abs(a.distance) >= 110.0]
+        line_bonus_s = min(float(line_preference_s),
+                           sum(min(1.0, (d - 110.0) / 210.0)
+                               for d in useful) * 1.15)
+    cost_s = time_s + complexity_s + uncertainty_s - line_bonus_s
+    return RouteCostBreakdown(time_s, complexity_s, uncertainty_s, line_bonus_s,
+                              position_sigma, heading_sigma, pos_ratio, head_ratio,
+                              cost_s)
+
+
 def evaluate_candidate(start, actions, robot, pixels_per_mm,
                        prefer_line_tracking=False, line_preference_s=1.8,
                        use_uncertainty=False, uncertainty_weight_s=1.0,
-                       simplicity_weight_s=0.075,
-                       uncertainty_params=None):
-    """Draft seconds-equivalent ranking; nominal errors, not calibrated odds.
-
-    With use_uncertainty=True, route-specific final AND peak estimated errors
-    replace the fixed line bonus. Simplicity applies independently of tracking.
-    """
-    time_s = estimate_execution_time(actions, robot)
-    complexity = simplicity_weight_s * max(0, len(actions) - 4)
-    if use_uncertainty:
-        from uncertainty import predict_route_uncertainty, UncertaintyParameters
-        parameters = uncertainty_params or UncertaintyParameters()
-        predicted = predict_route_uncertainty(start, actions, parameters)
-        # Dimensionless reference scales are tunable, not statistical thresholds.
-        final = predicted.final
-        final_score = (math.hypot(final.forward_mm, final.lateral_mm) / 20.0
-                       + final.heading_deg / 2.0)
-        peak_score = (predicted.peak_position_mm / 40.0
-                      + predicted.peak_heading_deg / 4.0)
-        return time_s + complexity + uncertainty_weight_s * (final_score + 0.15 * peak_score)
-    if not prefer_line_tracking:
-        return time_s + complexity
-    runs = [abs(a.distance) for a in actions if isinstance(a, LineTrack)]
-    useful = [d for d in runs if d >= 110.0]
-    benefit = min(float(line_preference_s),
-                  sum(min(1.0, (d - 110.0) / 210.0) for d in useful) * 1.15)
-    return time_s + complexity - benefit
-
+                       simplicity_weight_s=0.18, uncertainty_params=None,
+                       position_tolerance_mm=20.0, heading_tolerance_deg=2.0,
+                       non_cardinal_turn_penalty_s=0.45):
+    return score_candidate(
+        start, actions, robot, pixels_per_mm, prefer_line_tracking,
+        line_preference_s, use_uncertainty, uncertainty_weight_s,
+        simplicity_weight_s, uncertainty_params,
+        position_tolerance_mm, heading_tolerance_deg,
+        non_cardinal_turn_penalty_s).cost_s
 
 def generate_detour_candidates(start, destination, pixels_per_mm,
                                collision_checker, max_waypoints=24,
@@ -274,7 +335,17 @@ def generate_l_shaped_candidates(start, destination, pixels_per_mm,
 
     Works without a graph. Collision validation is optional but recommended.
     """
-    corners = ((destination[0], start.y), (start.x, destination[1]))
+    # Global-axis and robot-relative doglegs: when starting at a rotated
+    # heading, robot-relative routes often avoid unnecessary diagonal turns.
+    dx, dy = destination[0] - start.x, destination[1] - start.y
+    a = math.radians(start.heading)
+    forward_projection = dx * math.cos(a) + dy * math.sin(a)
+    sideways_projection = -dx * math.sin(a) + dy * math.cos(a)
+    corners = ((destination[0], start.y), (start.x, destination[1]),
+               (start.x + forward_projection * math.cos(a),
+                start.y + forward_projection * math.sin(a)),
+               (start.x - sideways_projection * math.sin(a),
+                start.y + sideways_projection * math.cos(a)))
     results, seen = [], set()
     for corner in corners:
         for first in generate_direct_candidates(start, corner, pixels_per_mm):
@@ -731,6 +802,7 @@ def generate_navigation_alternatives(start, destination, robot, pixels_per_mm,
                                      max_pairs=60, min_track_mm=40.0,
                                      prefer_line_tracking=True, line_preference_s=1.8,
                                      use_uncertainty=False, uncertainty_weight_s=1.0,
+                                     position_tolerance_mm=20.0, heading_tolerance_deg=2.0,
                                      **hybrid_options):
     """Return feasible, labelled alternatives for the GUI; no fake diversity.
 
@@ -763,7 +835,7 @@ def generate_navigation_alternatives(start, destination, robot, pixels_per_mm,
         # dictate every physical movement; keep the originals alongside them.
         simple_routes = [actions for label,actions in alternatives
                          if label in ('Forward','Reverse','L-shaped','Detour')]
-        for base in sorted(simple_routes, key=lambda r: estimate_execution_time(r,robot))[:12]:
+        for base in sorted(simple_routes, key=lambda r: estimate_execution_time(r,robot))[:8]:
             for route in augment_route_with_tracking(
                 start,base,graph,robot,collision_checker=collision_checker,
                 line_width_mm=hybrid_options.get('line_width_mm',20.0),
@@ -795,9 +867,19 @@ def generate_navigation_alternatives(start, destination, robot, pixels_per_mm,
             edge_validator=hybrid_options.get('edge_validator'),
             min_track_mm=max(110.0, min_track_mm)):
             add(route, 'Opportunistic track')
+        # Geometry FIRST, optional tracking SECOND. A deep graph search is
+        # expensive and typically only worthwhile if simpler routes fail.
+        # Keep a bounded graph fallback even for simple destinations to avoid
+        # losing useful lines that are not near the direct path.
+        has_simple = bool(simple_routes)
+        if has_simple:
+            graph_budget = min(max_pairs, 12 if max_pairs <= 30 else
+                               24 if max_pairs <= 60 else 48)
+        else:
+            graph_budget = max_pairs
         hybrid = generate_hybrid_candidates(
             start, destination, graph, robot,
-            max_pairs=max_pairs, min_track_mm=min_track_mm,
+            max_pairs=graph_budget, min_track_mm=min_track_mm,
             collision_checker=collision_checker, **hybrid_options)
         for route in hybrid:
             add(route, 'Hybrid')
@@ -808,7 +890,9 @@ def generate_navigation_alternatives(start, destination, robot, pixels_per_mm,
         start, item[1], robot, pixels_per_mm,
         prefer_line_tracking=prefer_line_tracking,
         line_preference_s=line_preference_s,
-        use_uncertainty=use_uncertainty, uncertainty_weight_s=uncertainty_weight_s))
+        use_uncertainty=use_uncertainty, uncertainty_weight_s=uncertainty_weight_s,
+        position_tolerance_mm=position_tolerance_mm,
+        heading_tolerance_deg=heading_tolerance_deg))
     return alternatives
 
 
@@ -824,7 +908,9 @@ def plan_navigation(start, destination, robot, pixels_per_mm, graph=None, collis
         prefer_line_tracking=hybrid_options.get('prefer_line_tracking', True),
         line_preference_s=hybrid_options.get('line_preference_s', 1.8),
         use_uncertainty=hybrid_options.get('use_uncertainty', False),
-        uncertainty_weight_s=hybrid_options.get('uncertainty_weight_s', 1.0))
+        uncertainty_weight_s=hybrid_options.get('uncertainty_weight_s', 1.0),
+        position_tolerance_mm=hybrid_options.get('position_tolerance_mm', 20.0),
+        heading_tolerance_deg=hybrid_options.get('heading_tolerance_deg', 2.0))
 
 
 def segment_intersection(a, b, c, d):
@@ -1060,6 +1146,31 @@ def generate_hybrid_candidates(start, destination, graph, robot, max_pairs=60,
         return []
     exits = list(_unique_track_candidates(
         generate_exit_candidates(entries[0], destination, graph)))
+    # Bound the combinatorial entry/exit product BEFORE making graph copies,
+    # Dijkstra searches, sensor acquisition candidates and collision probes.
+    # Keep both near-field and a few far-field candidates; the beam still
+    # explores graph topology for routes that simple geometry cannot cover.
+    def shortlist(candidates, point, budget):
+        by_edge = {}
+        for c in candidates:
+            distance = math.dist(c.point, point)
+            key = id(c.edge)
+            item = by_edge.setdefault(key, {})
+            kind = 'inside' if c.kind in ('projection','direct_intersection') else 'endpoint'
+            if kind not in item or distance < item[kind][0]:
+                item[kind] = (distance, c)
+        diverse = sorted((entry for kinds in by_edge.values() for entry in kinds.values()),
+                         key=lambda item: item[0])
+        selected = [c for _, c in diverse[:budget]]
+        # Preserve a small interior quota even when endpoint candidates are closer.
+        interior = sorted((c for c in candidates if c.kind in ('projection','direct_intersection')),
+                          key=lambda c: math.dist(c.point, point))[:max(2,budget//4)]
+        return list(_unique_track_candidates(selected + interior))[:budget]
+
+    # Deep search explores more but doesn't grow quadratically with all graph nodes.
+    limit = 12 if max_pairs <= 30 else 18 if max_pairs <= 60 else 28
+    entries = shortlist(entries, (start.x, start.y), limit)
+    exits = shortlist(exits, destination, limit)
     pairs = []
     for entry in entries:
         for exit in exits:

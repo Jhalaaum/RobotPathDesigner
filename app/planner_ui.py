@@ -12,6 +12,7 @@ import math
 import numpy as np
 from collision import CollisionChecker, Obstacle, transform_polygon
 from sensor_geometry import raster_edge_validator
+from uncertainty import predict_route_uncertainty
 
 
 class DestinationView(QGraphicsView):
@@ -120,17 +121,24 @@ def open_planner(window):
     preference.setChecked(True)
     preference.setToolTip('A modest, bounded ranking bonus for meaningful tracking sections. Short or long-detour routes receive no special advantage.')
     rl.addWidget(preference)
+    reliability = QCheckBox('Reliability-aware ranking (experimental)')
+    reliability.setChecked(True)
+    reliability.setToolTip('Ranks by time, route complexity and estimated final/peak positioning uncertainty. Model is not calibrated.')
+    rl.addWidget(reliability)
+    weight_row = QHBoxLayout(); weight_row.addWidget(QLabel('Reliability weighting'))
+    reliability_weight = QDoubleSpinBox(); reliability_weight.setRange(0, 5); reliability_weight.setSingleStep(0.25); reliability_weight.setDecimals(2); reliability_weight.setValue(1.0)
+    weight_row.addWidget(reliability_weight); rl.addLayout(weight_row)
     filters = QHBoxLayout(); filters.addWidget(QLabel('Show:')); filter_box = QComboBox(); filter_box.addItems(['All routes','Non-tracking only','Hybrid only']); filters.addWidget(filter_box,1); rl.addLayout(filters)
     status = QLabel('Pick a destination to begin.'); status.setWordWrap(True); rl.addWidget(status)
-    table = QTableWidget(0,5); table.setHorizontalHeaderLabels(['Route','Time (s)','Track (mm)','Actions','Cost'])
+    table = QTableWidget(0,7); table.setHorizontalHeaderLabels(['Route','Time (s)','Track (mm)','Actions','Pos σ (mm)','Heading σ','Cost'])
     table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers); table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows); table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
     table.verticalHeader().hide(); table.horizontalHeader().setSectionResizeMode(0,QHeaderView.ResizeMode.Stretch)
-    for col in range(1,5): table.horizontalHeader().setSectionResizeMode(col,QHeaderView.ResizeMode.ResizeToContents)
+    for col in range(1,7): table.horizontalHeader().setSectionResizeMode(col,QHeaderView.ResizeMode.ResizeToContents)
     table.setAlternatingRowColors(True); rl.addWidget(table, 2)
     summary = QLabel('Select a route to preview.'); summary.setWordWrap(True); rl.addWidget(summary)
     codebar = QHBoxLayout(); codebar.addWidget(QLabel('Pybricks preview')); codebar.addStretch(); copy_btn = QPushButton('Copy code'); copy_btn.setEnabled(False); codebar.addWidget(copy_btn); rl.addLayout(codebar)
     editor = QPlainTextEdit(); editor.setReadOnly(True); editor.setStyleSheet('font-family: monospace;'); rl.addWidget(editor,1)
-    warning = QLabel('Experimental: nominal footprint and sensor edge checks; no physical feedback, articulated attachments, or uncertainty model. Review before physical use.'); warning.setWordWrap(True); layout.addWidget(warning)
+    warning = QLabel('Experimental: nominal footprint and sensor edge checks; no physical feedback or articulated attachments; uncertainty estimates are uncalibrated. Review before physical use.'); warning.setWordWrap(True); layout.addWidget(warning)
     controls = QHBoxLayout(); controls.addStretch(); close = QPushButton('Close'); apply = QPushButton('Apply selected route…'); apply.setEnabled(False); apply.setDefault(False); controls.addWidget(close); controls.addWidget(apply); layout.addLayout(controls)
     choices = []; visible = []; destination = [start.x,start.y]; busy = False
     pixmap = QPixmap.fromImage(canvas.background_image)
@@ -184,7 +192,8 @@ def open_planner(window):
         cost, seconds, actions, track, label = visible[idx]
         redraw(actions); editor.setPlainText(to_pybricks(Program(actions)))
         end = calculate_end_pose(start,actions,scale)
-        summary.setText(f'{label} · {seconds:.2f} s estimated · {track:.0f} mm tracking · arrival heading {end.heading:.1f}°' + (' · junction stop: predicted position only' if any(isinstance(a, TrackToIntersection) for a in actions) else ''))
+        unc = predict_route_uncertainty(start, actions).final
+        summary.setText(f'{label} · {seconds:.2f} s estimated · {track:.0f} mm tracking · arrival heading {end.heading:.1f}° · estimated σ position {math.hypot(unc.forward_mm,unc.lateral_mm):.1f} mm, heading {unc.heading_deg:.2f}°' + (' · junction stop: predicted position only' if any(isinstance(a, TrackToIntersection) for a in actions) else ''))
         apply.setEnabled(bool(actions)); copy_btn.setEnabled(True)
 
     def populate(*_):
@@ -210,7 +219,9 @@ def open_planner(window):
         visible[:] = leaders + shown
         table.blockSignals(True); table.setRowCount(len(visible))
         for row, (cost, seconds, actions, track, label) in enumerate(visible):
-            for col, value in enumerate([label, f'{seconds:.2f}',f'{track:.0f}',str(len(actions)),f'{cost:.2f}']):
+            unc = predict_route_uncertainty(start, actions).final
+            for col, value in enumerate([label, f'{seconds:.2f}',f'{track:.0f}',str(len(actions)),
+                                         f'{math.hypot(unc.forward_mm,unc.lateral_mm):.1f}',f'{unc.heading_deg:.2f}°',f'{cost:.2f}']):
                 table.setItem(row,col,QTableWidgetItem(value))
         table.clearSelection(); table.setCurrentCell(0,0) if visible else table.setCurrentCell(-1,-1)
         table.blockSignals(False); display()
@@ -232,19 +243,28 @@ def open_planner(window):
                 start,destination,canvas.robot,scale,graph=graph,
                 collision_checker=checker,max_pairs=budget.currentData(),
                 prefer_line_tracking=preference.isChecked(),
+                use_uncertainty=reliability.isChecked(), uncertainty_weight_s=reliability_weight.value(),
                 sensor_aware=True,line_width_mm=line_width.value(),
                 edge_validator=validator if raster.isChecked() else None)
             choices.clear()
             for label, actions in routes:
                 track=sum(abs(a.distance) for a in actions if isinstance(a,LineTrack))
                 choices.append((evaluate_candidate(start,actions,canvas.robot,scale,
-                                               prefer_line_tracking=preference.isChecked()),
+                                               prefer_line_tracking=preference.isChecked(),
+                                               use_uncertainty=reliability.isChecked(),
+                                               uncertainty_weight_s=reliability_weight.value()),
                                 estimate_execution_time(actions,canvas.robot),actions,track,label))
             counts={name:sum(1 for c in choices if c[4]==name) for name in ('Forward','Reverse','L-shaped','Detour','Line-augmented','Intersection track','Junction corner','Opportunistic track','Hybrid','Shortcut')}
-            status.setText((" · ".join(f"{n} {name.lower()}" for name,n in counts.items() if n)
-                            + ". Ranked by draft navigation cost (uncertainty not yet modelled)."
-                            + (" Collision checks OFF." if checker is None else ""))
-                           if choices else 'No feasible route found. Try a different destination, inspect field objects, or adjust the clearance. The detour search is still limited.')
+            if choices:
+                rank_note = ("Experimental uncertainty ranking enabled."
+                             if reliability.isChecked() else
+                             "Ranked by time, simplicity and optional line preference.")
+                message = " · ".join(f"{n} {name.lower()}" for name,n in counts.items() if n)
+                if checker is None:
+                    rank_note += " Collision checks OFF."
+                status.setText(message + ". " + rank_note)
+            else:
+                status.setText('No feasible route found. Try a different destination, inspect field objects, or adjust the clearance. The detour search is still limited.')
             populate()
         except Exception as exc:
             choices.clear(); populate(); status.setText(f'Planning failed: {exc}')
@@ -276,8 +296,8 @@ def open_planner(window):
     x.valueChanged.connect(invalidate); y.valueChanged.connect(invalidate); budget.currentIndexChanged.connect(invalidate)
     auto.toggled.connect(lambda on: timer.start() if on and not choices else timer.stop())
     filter_box.currentIndexChanged.connect(populate); table.itemSelectionChanged.connect(display)
-    for control in (check,movable,raster,preference): control.toggled.connect(invalidate)
-    for control in (margin,line_width): control.valueChanged.connect(invalidate)
+    for control in (check,movable,raster,preference,reliability): control.toggled.connect(invalidate)
+    for control in (margin,line_width,reliability_weight): control.valueChanged.connect(invalidate)
     generate.clicked.connect(run); timer.timeout.connect(run); apply.clicked.connect(commit); close.clicked.connect(dialog.reject)
     copy_btn.clicked.connect(lambda: QApplication.clipboard().setText(editor.toPlainText()))
     invalidate(); QTimer.singleShot(0,fit_map); dialog.exec()

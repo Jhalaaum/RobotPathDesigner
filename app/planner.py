@@ -158,24 +158,34 @@ def estimate_execution_time(actions, robot, drive_motor_dps=600.0, turn_motor_dp
 
 
 def evaluate_candidate(start, actions, robot, pixels_per_mm,
-                       prefer_line_tracking=False, line_preference_s=1.8):
-    """Draft cost (seconds-equivalent). No claims about measured reliability.
+                       prefer_line_tracking=False, line_preference_s=1.8,
+                       use_uncertainty=False, uncertainty_weight_s=1.0,
+                       simplicity_weight_s=0.075,
+                       uncertainty_params=None):
+    """Draft seconds-equivalent ranking; nominal errors, not calibrated odds.
 
-    Give a *bounded* preference to a meaningful continuous tracking run.
-    A very short run earns nothing; many separate acquisitions do not stack
-    unlimited bonuses. Longer or physically infeasible detours are not rewarded.
+    With use_uncertainty=True, route-specific final AND peak estimated errors
+    replace the fixed line bonus. Simplicity applies independently of tracking.
     """
     time_s = estimate_execution_time(actions, robot)
+    complexity = simplicity_weight_s * max(0, len(actions) - 4)
+    if use_uncertainty:
+        from uncertainty import predict_route_uncertainty, UncertaintyParameters
+        parameters = uncertainty_params or UncertaintyParameters()
+        predicted = predict_route_uncertainty(start, actions, parameters)
+        # Dimensionless reference scales are tunable, not statistical thresholds.
+        final = predicted.final
+        final_score = (math.hypot(final.forward_mm, final.lateral_mm) / 20.0
+                       + final.heading_deg / 2.0)
+        peak_score = (predicted.peak_position_mm / 40.0
+                      + predicted.peak_heading_deg / 4.0)
+        return time_s + complexity + uncertainty_weight_s * (final_score + 0.15 * peak_score)
     if not prefer_line_tracking:
-        return time_s
+        return time_s + complexity
     runs = [abs(a.distance) for a in actions if isinstance(a, LineTrack)]
     useful = [d for d in runs if d >= 110.0]
-    # First useful section supplies most value; other sections have diminishing
-    # returns, preventing the planner from following the entire line network.
     benefit = min(float(line_preference_s),
                   sum(min(1.0, (d - 110.0) / 210.0) for d in useful) * 1.15)
-    # A modest complexity penalty discourages the 34-action graph routes.
-    complexity = 0.075 * max(0, len(actions) - 4)
     return time_s + complexity - benefit
 
 
@@ -720,6 +730,7 @@ def generate_navigation_alternatives(start, destination, robot, pixels_per_mm,
                                      graph=None, collision_checker=None,
                                      max_pairs=60, min_track_mm=40.0,
                                      prefer_line_tracking=True, line_preference_s=1.8,
+                                     use_uncertainty=False, uncertainty_weight_s=1.0,
                                      **hybrid_options):
     """Return feasible, labelled alternatives for the GUI; no fake diversity.
 
@@ -796,7 +807,8 @@ def generate_navigation_alternatives(start, destination, robot, pixels_per_mm,
     alternatives.sort(key=lambda item: evaluate_candidate(
         start, item[1], robot, pixels_per_mm,
         prefer_line_tracking=prefer_line_tracking,
-        line_preference_s=line_preference_s))
+        line_preference_s=line_preference_s,
+        use_uncertainty=use_uncertainty, uncertainty_weight_s=uncertainty_weight_s))
     return alternatives
 
 
@@ -810,7 +822,9 @@ def plan_navigation(start, destination, robot, pixels_per_mm, graph=None, collis
     return best, evaluate_candidate(
         start, best, robot, pixels_per_mm,
         prefer_line_tracking=hybrid_options.get('prefer_line_tracking', True),
-        line_preference_s=hybrid_options.get('line_preference_s', 1.8))
+        line_preference_s=hybrid_options.get('line_preference_s', 1.8),
+        use_uncertainty=hybrid_options.get('use_uncertainty', False),
+        uncertainty_weight_s=hybrid_options.get('uncertainty_weight_s', 1.0))
 
 
 def segment_intersection(a, b, c, d):

@@ -13,6 +13,10 @@ import numpy as np
 from collision import CollisionChecker, Obstacle, transform_polygon
 from sensor_geometry import raster_edge_validator
 from uncertainty import predict_route_uncertainty
+from planner import SearchCancelled
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from types import SimpleNamespace
 
 
 class DestinationView(QGraphicsView):
@@ -68,7 +72,13 @@ def open_planner(window):
         obstacle_items.append((item.data["kind"],Obstacle(item.data["name"],tuple((p.x(),p.y()) for p in pts))))
     img=canvas.background_image.convertToFormat(QImage.Format.Format_RGB888)
     rgb=np.frombuffer(img.constBits(),dtype=np.uint8).reshape(img.height(),img.bytesPerLine())[:,:img.width()*3].reshape(img.height(),img.width(),3)
-    validator=raster_edge_validator(rgb,scale,canvas.robot)
+    # Pure numpy arrays are safe for worker use; never access a QImage off-thread.
+    rgb = np.array(rgb, copy=True)
+    robot_snapshot = SimpleNamespace(**{
+        key: getattr(canvas.robot, key) for key in (
+            'wheel_diameter','axle_track','sensor_x_mm','sensor_y_mm',
+            'sensor_diameter_mm') if hasattr(canvas.robot,key)})
+    validator=raster_edge_validator(rgb,scale,robot_snapshot)
     dialog = QDialog(window)
     dialog.setWindowTitle('Route planner')
     dialog.resize(1180, 760)
@@ -111,6 +121,8 @@ def open_planner(window):
     options = QHBoxLayout(); auto = QCheckBox('Auto-plan'); auto.setChecked(True); options.addWidget(auto)
     budget = QComboBox(); budget.addItem('Quick search',30); budget.addItem('Standard search',60); budget.addItem('Deeper search',180); budget.setCurrentIndex(1)
     options.addWidget(budget); generate = QPushButton('Generate routes'); options.addWidget(generate); rl.addLayout(options)
+    search_mode=QComboBox(); search_mode.addItem('Two-stage (recommended)', 'two_stage'); search_mode.addItem('Legacy candidate search', 'legacy')
+    rl.addWidget(search_mode)
     physical = QGroupBox("Physical constraints — draft defaults"); pl = QVBoxLayout(physical)
     check = QCheckBox("Check obstacles and mat boundary"); check.setChecked(True); pl.addWidget(check)
     movable = QCheckBox("Include movable / mission objects"); movable.setToolTip("Off by default: demo mission-object locations are approximate. Enable for fixed, verified placements."); movable.setChecked(False); pl.addWidget(movable)
@@ -158,6 +170,13 @@ def open_planner(window):
     choices = []; visible = []; destination = [start.x,start.y]; busy = False
     pixmap = QPixmap.fromImage(canvas.background_image)
     timer = QTimer(dialog); timer.setSingleShot(True); timer.setInterval(350)
+    # Exactly one worker per dialog. No Qt/UI objects or QImages enter the worker.
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='robot-planner')
+    active_future = [None]
+    cancel_event = [None]
+    pending_replan = [False]
+    closed = [False]
+    poller = QTimer(dialog); poller.setInterval(40)
 
     def fit_map():
         view.fitInView(scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
@@ -257,59 +276,137 @@ def open_planner(window):
         table.clearSelection(); table.setCurrentCell(0,0) if visible else table.setCurrentCell(-1,-1)
         table.blockSignals(False); display()
 
-    def run():
-        nonlocal busy
-        if busy: return
-        timer.stop(); busy = True; generate.setEnabled(False); apply.setEnabled(False)
-        status.setText('Searching route alternatives…'); QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+    def compute_routes(target, snapshot, stop):
+        """Executed on the background thread with Python-only snapshots."""
+        if stop.is_set():
+            raise SearchCancelled()
+        blocked = snapshot['blocked']
+        checker = (CollisionChecker(
+            footprint, blocked, scale, bounds=(0,0,width-1,height-1),
+            margin_mm=snapshot['margin']) if snapshot['check'] else None)
+        if checker is not None:
+            hit = checker.check_pose(start)
+            if hit:
+                return None, f'Starting footprint violates clearance: {hit.obstacle}.'
+        options = dict(
+            graph=graph,collision_checker=checker,
+            max_pairs=snapshot['budget'],
+            prefer_line_tracking=snapshot['preference'],
+            use_uncertainty=snapshot['reliability'],
+            uncertainty_weight_s=snapshot['reliability_weight'],
+            position_tolerance_mm=snapshot['pos_tolerance'],
+            heading_tolerance_deg=snapshot['heading_tolerance'],
+            sensor_aware=True,line_width_mm=snapshot['line_width'],
+            edge_validator=validator if snapshot['raster'] else None,
+            search_mode=snapshot['search_mode'],cancel=stop.is_set)
+        routes = generate_navigation_alternatives(
+            start,target,robot_snapshot,scale,**options)
+        return routes, ('Collision checks OFF.' if checker is None else '')
+
+    def start_search():
+        if closed[0]:
+            return
+        if active_future[0] is not None:
+            # The current result is obsolete. Request graceful cancellation.
+            pending_replan[0] = True
+            cancel_event[0].set()
+            status.setText('Cancelling obsolete search…')
+            return
+        timer.stop()
+        target=(start.x+x.value()*scale,start.y+y.value()*scale)
+        destination[:]=target
+        blocked=[o for kind,o in obstacle_items if kind in ('Static obstacle','Barrier')
+                 or (movable.isChecked() and kind not in
+                     ('Target zone','Terrain region','Grid / matrix','Colour marker'))]
+        snapshot=dict(blocked=tuple(blocked),check=check.isChecked(),
+                      margin=margin.value(),budget=budget.currentData(),
+                      preference=preference.isChecked(),
+                      reliability=reliability.isChecked(),
+                      reliability_weight=reliability_weight.value(),
+                      pos_tolerance=pos_tolerance.value(),
+                      heading_tolerance=heading_tolerance.value(),
+                      line_width=line_width.value(),raster=raster.isChecked(),
+                      search_mode=search_mode.currentData())
+        stop=Event(); cancel_event[0]=stop
+        active_future[0]=executor.submit(compute_routes,target,snapshot,stop)
+        pending_replan[0]=False
+        generate.setText('Cancel search')
+        apply.setEnabled(False)
+        status.setText('Searching routes in background…')
+        poller.start()
+
+    def on_generate():
+        if active_future[0] is not None:
+            cancel_event[0].set()
+            pending_replan[0] = False
+            status.setText('Cancelling search…')
+        else:
+            start_search()
+
+    def poll_result():
+        future=active_future[0]
+        if future is None or not future.done():
+            return
+        poller.stop()
+        active_future[0]=None
+        generate.setText('Generate routes')
+        cancelled=cancel_event[0].is_set()
         try:
-            destination[:] = [start.x+x.value()*scale,start.y+y.value()*scale]
-            blocked=[o for kind,o in obstacle_items if kind in ("Static obstacle","Barrier") or (movable.isChecked() and kind not in ("Target zone","Terrain region","Grid / matrix","Colour marker"))]
-            checker=CollisionChecker(footprint,blocked,scale,bounds=(0,0,width-1,height-1),margin_mm=margin.value()) if check.isChecked() else None
-            if checker is not None:
-                initial_hit=checker.check_pose(start)
-                if initial_hit:
-                    choices.clear(); populate(); status.setText(f"Starting footprint violates clearance: {initial_hit.obstacle}. Adjust start, objects or clearance."); return
-            routes = generate_navigation_alternatives(
-                start,destination,canvas.robot,scale,graph=graph,
-                collision_checker=checker,max_pairs=budget.currentData(),
-                prefer_line_tracking=preference.isChecked(),
-                use_uncertainty=reliability.isChecked(), uncertainty_weight_s=reliability_weight.value(),
-                position_tolerance_mm=pos_tolerance.value(),
-                heading_tolerance_deg=heading_tolerance.value(),
-                sensor_aware=True,line_width_mm=line_width.value(),
-                edge_validator=validator if raster.isChecked() else None)
-            choices.clear()
-            for label, actions in routes:
-                track=sum(abs(a.distance) for a in actions if isinstance(a,LineTrack))
-                choices.append((evaluate_candidate(start,actions,canvas.robot,scale,
-                                               prefer_line_tracking=preference.isChecked(),
-                                               use_uncertainty=reliability.isChecked(),
-                                               uncertainty_weight_s=reliability_weight.value(),
-                                               position_tolerance_mm=pos_tolerance.value(),
-                                               heading_tolerance_deg=heading_tolerance.value()),
-                                estimate_execution_time(actions,canvas.robot),actions,track,label))
-            counts={name:sum(1 for c in choices if c[4]==name) for name in ('Forward','Reverse','L-shaped','Detour','Line-augmented','Intersection track','Junction corner','Opportunistic track','Hybrid','Shortcut')}
-            if choices:
-                rank_note = ("Experimental uncertainty ranking enabled."
-                             if reliability.isChecked() else
-                             "Ranked by time, simplicity and optional line preference.")
-                message = " · ".join(f"{n} {name.lower()}" for name,n in counts.items() if n)
-                if checker is None:
-                    rank_note += " Collision checks OFF."
-                status.setText(message + ". " + rank_note)
-            else:
-                status.setText('No feasible route found. Try a different destination, inspect field objects, or adjust the clearance. The detour search is still limited.')
-            populate()
+            routes,note=future.result()
+        except SearchCancelled:
+            routes,note=None,'Search cancelled.'
         except Exception as exc:
-            choices.clear(); populate(); status.setText(f'Planning failed: {exc}')
-        finally:
-            busy=False; generate.setEnabled(True); QApplication.restoreOverrideCursor()
+            routes,note=None,f'Planning failed: {exc}'
+        if pending_replan[0]:
+            pending_replan[0]=False
+            start_search()
+            return
+        if cancelled or routes is None:
+            status.setText(note if note else 'Search cancelled.')
+            return
+        choices.clear()
+        for label,actions in routes:
+            track=sum(abs(a.distance) for a in actions if isinstance(a,LineTrack))
+            cost=evaluate_candidate(start,actions,robot_snapshot,scale,
+                prefer_line_tracking=preference.isChecked(),
+                use_uncertainty=reliability.isChecked(),
+                uncertainty_weight_s=reliability_weight.value(),
+                position_tolerance_mm=pos_tolerance.value(),
+                heading_tolerance_deg=heading_tolerance.value())
+            choices.append((cost,estimate_execution_time(actions,robot_snapshot),
+                            actions,track,label))
+        counts={name:sum(1 for c in choices if c[4]==name) for name in (
+            'Forward','Reverse','L-shaped','Detour','Line-augmented',
+            'Intersection track','Junction corner','Opportunistic track',
+            'Hybrid','Track corner','Shortcut')}
+        if choices:
+            rank_note=('Experimental uncertainty ranking enabled.'
+                       if reliability.isChecked() else
+                       'Ranked by time, simplicity and optional line preference.')
+            status.setText(' · '.join(f'{n} {name.lower()}' for name,n
+                              in counts.items() if n)+'. '+rank_note+' '+note)
+        else:
+            status.setText('No feasible route found for these constraints. '+note)
+        populate()
 
     def invalidate(*_):
-        destination[:] = [start.x+x.value()*scale,start.y+y.value()*scale]
-        choices.clear(); populate(); status.setText('Destination or search settings changed.')
-        if auto.isChecked(): timer.start()
+        destination[:]=[start.x+x.value()*scale,start.y+y.value()*scale]
+        choices.clear(); populate()
+        if active_future[0] is not None:
+            cancel_event[0].set()
+            pending_replan[0]=auto.isChecked()
+            status.setText('Settings changed; cancelling previous search…')
+        else:
+            status.setText('Destination or search settings changed.')
+            if auto.isChecked():
+                timer.start()
+
+    def close_worker(*_):
+        closed[0]=True
+        timer.stop();poller.stop()
+        if cancel_event[0] is not None:
+            cancel_event[0].set()
+        executor.shutdown(wait=False,cancel_futures=True)
 
     def choose_destination(px,py):
         if 0<=px<width and 0<=py<height:
@@ -329,10 +426,14 @@ def open_planner(window):
 
     view.destinationClicked.connect(choose_destination); fit.clicked.connect(fit_map)
     x.valueChanged.connect(invalidate); y.valueChanged.connect(invalidate); budget.currentIndexChanged.connect(invalidate)
-    auto.toggled.connect(lambda on: timer.start() if on and not choices else timer.stop())
+    auto.toggled.connect(lambda on: invalidate() if on else timer.stop())
     filter_box.currentIndexChanged.connect(populate); table.itemSelectionChanged.connect(display)
     for control in (check,movable,raster,preference,reliability): control.toggled.connect(invalidate)
     for control in (margin,line_width,reliability_weight,pos_tolerance,heading_tolerance): control.valueChanged.connect(invalidate)
-    generate.clicked.connect(run); timer.timeout.connect(run); apply.clicked.connect(commit); close.clicked.connect(dialog.reject)
+    search_mode.currentIndexChanged.connect(invalidate)
+    generate.clicked.connect(on_generate); timer.timeout.connect(start_search)
+    poller.timeout.connect(poll_result)
+    dialog.finished.connect(close_worker)
+    apply.clicked.connect(commit); close.clicked.connect(dialog.reject)
     copy_btn.clicked.connect(lambda: QApplication.clipboard().setText(editor.toPlainText()))
     invalidate(); QTimer.singleShot(0,fit_map); dialog.exec()

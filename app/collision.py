@@ -68,6 +68,10 @@ class CollisionChecker:
             self.obstacle_bounds.append(polygon.bounds)
             self.obstacles.append((o.name,prep(polygon)))
         self.bounds=prep(box(*bounds).buffer(-self.padding)) if bounds is not None else None
+        # Conservative rectangle enclosed in the prepared boundary.  Fast
+        # broad-phase checks never replace detailed sampling near obstacles.
+        self.fast_bounds = (bounds[0] + self.padding, bounds[1] + self.padding,
+                            bounds[2] - self.padding, bounds[3] - self.padding) if bounds else None
 
     def detour_waypoints(self):
         """Conservative corner hints, not a complete free-space search."""
@@ -83,14 +87,51 @@ class CollisionChecker:
             if obstacle.intersects(p): return CollisionResult(name,pose,action_index)
         return None
 
+    @staticmethod
+    def _overlap(a, b):
+        # Bounding-box contact counts as potentially colliding.
+        return a[0] <= b[2] and a[2] >= b[0] and a[1] <= b[3] and a[3] >= b[1]
+
+    def _clearly_free_action(self, pose, action, end):
+        """Conservative swept AABB test; false means do the original samples.
+
+        For a straight translation, the union of footprints lies in the
+        bounding box of the two endpoint footprints. For an in-place turn,
+        the robot remains in its circumscribed disk. No curved or nonrigid
+        manoeuvre is skipped.
+        """
+        if isinstance(action, Turn):
+            radius = self.radius * self.scale
+            swept = (pose.x - radius, pose.y - radius,
+                     pose.x + radius, pose.y + radius)
+        elif isinstance(action, (Drive, LineTrack)):
+            vertices = transform_polygon(self.footprint, pose, self.scale)
+            vertices += transform_polygon(self.footprint, end, self.scale)
+            swept = (min(p[0] for p in vertices), min(p[1] for p in vertices),
+                     max(p[0] for p in vertices), max(p[1] for p in vertices))
+        else:
+            return False
+        if self.fast_bounds is not None:
+            lowx, lowy, highx, highy = self.fast_bounds
+            if not (lowx < swept[0] and swept[2] < highx and
+                    lowy < swept[1] and swept[3] < highy):
+                return False
+        return all(not self._overlap(swept, rect) for rect in self.obstacle_bounds)
+
     def check_route(self,start,actions):
         pose=start
         hit=self.check_pose(pose)
         if hit: return hit
-        for i,action in enumerate(actions):
-            for pose in sample_action_poses(pose,action,self.scale,self.step_mm,self.step_deg,self.radius):
-                hit=self.check_pose(pose,i)
+        from planner import calculate_end_pose
+        for i, action in enumerate(actions):
+            end = calculate_end_pose(pose, (action,), self.scale)
+            if self._clearly_free_action(pose, action, end):
+                pose = end
+                continue
+            for sampled in sample_action_poses(pose,action,self.scale,self.step_mm,self.step_deg,self.radius):
+                hit=self.check_pose(sampled,i)
                 if hit: return hit
+            pose = end
         return None
 
 

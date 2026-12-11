@@ -6,6 +6,78 @@ from actions import Drive, Turn, LineTrack, TrackToIntersection
 import copy
 
 
+class SearchCancelled(Exception):
+    """Raised by cooperative searches when the UI has requested cancellation."""
+
+
+def _check_cancel(cancel):
+    if cancel is not None and cancel():
+        raise SearchCancelled()
+
+
+def _route_landmarks(start, actions, scale):
+    """Coarse shape fingerprints: turn locations and equal-distance samples.
+
+    Unlike action-tuple equality, these capture spatially redundant routes.
+    The fingerprint only selects WHICH bases to augment; it never rejects
+    the original feasible routes or changes their score.
+    """
+    pose = start
+    samples = [(pose.x, pose.y)]
+    for action in actions:
+        end = calculate_end_pose(pose, (action,), scale)
+        if isinstance(action, (Drive, LineTrack)):
+            steps = max(1, int(abs(action.distance) / 125))
+            for i in range(1, steps + 1):
+                f = i / steps
+                samples.append((pose.x + f * (end.x-pose.x), pose.y + f * (end.y-pose.y)))
+        elif isinstance(action, Turn):
+            samples.append((pose.x, pose.y))
+        pose = end
+    if len(samples) == 1:
+        samples.append(samples[0])
+    # Stable resampling by travelled polyline distance, not number of actions.
+    cumulative = [0.0]
+    for a,b in zip(samples,samples[1:]):
+        cumulative.append(cumulative[-1] + math.dist(a,b))
+    if cumulative[-1] < 1e-6:
+        return (samples[0],) * 5
+    result = []
+    for fraction in (0, 0.25, 0.5, 0.75, 1):
+        target = fraction * cumulative[-1]
+        for k in range(1,len(cumulative)):
+            if cumulative[k] + 1e-9 >= target:
+                span = cumulative[k] - cumulative[k-1]
+                t = (target-cumulative[k-1]) / span if span else 0.0
+                result.append((samples[k-1][0]*(1-t)+samples[k][0]*t,
+                               samples[k-1][1]*(1-t)+samples[k][1]*t))
+                break
+    return tuple(result)
+
+
+def select_geometric_seeds(start, candidates, robot, scale, max_seeds=8,
+                           diversity_mm=85):
+    """Choose diverse, short, simple geometric bases for line augmentation.
+
+    Input is (label, actions). Candidates remain untouched: this controls only
+    the expensive augment_route_with_tracking stage.
+    """
+    if max_seeds <= 0 or not candidates:
+        return []
+    ranked = sorted(candidates, key=lambda pair:
+                    (estimate_execution_time(pair[1],robot), len(pair[1])))
+    selected, shapes = [], []
+    for label,actions in ranked:
+        shape=_route_landmarks(start,actions,scale)
+        if any(max(math.dist(a,b) for a,b in zip(shape,old)) < diversity_mm*scale
+               for old in shapes):
+            continue
+        selected.append((label,actions)); shapes.append(shape)
+        if len(selected) >= max_seeds:
+            break
+    return selected
+
+
 @dataclass(frozen=True)
 class Pose:
     x: float
@@ -252,7 +324,8 @@ def evaluate_candidate(start, actions, robot, pixels_per_mm,
 
 def generate_detour_candidates(start, destination, pixels_per_mm,
                                collision_checker, max_waypoints=24,
-                               max_pair_tests=48, max_results=24):
+                               max_pair_tests=48, max_results=24,
+                               cancel=None):
     """Try up to two obstacle-clearance corner waypoints.
 
     Obstacles with nonzero area often require TWO waypoints to go around;
@@ -270,6 +343,7 @@ def generate_detour_candidates(start, destination, pixels_per_mm,
     results = []
     seen = set()
     for waypoints in paths:
+        _check_cancel(cancel)
         beams = [((),start)]
         for point in (*waypoints, destination):
             next_beams = []
@@ -362,7 +436,7 @@ def generate_l_shaped_candidates(start, destination, pixels_per_mm,
 
 def generate_junction_corner_candidates(start, destination, base_routes,
                                         pixels_per_mm, collision_checker=None,
-                                        max_results=160):
+                                        max_results=160, cancel=None):
     """After a known intersection stop, continue with a simple orthogonal dogleg.
 
     In particular, this can give: TRACK_TO_INTERSECTION -> DRIVE along the
@@ -373,6 +447,7 @@ def generate_junction_corner_candidates(start, destination, base_routes,
     """
     results, seen = [], set()
     for actions in base_routes:
+        _check_cancel(cancel)
         prefix = []
         pose = start
         for action in actions:
@@ -402,7 +477,8 @@ def generate_junction_corner_candidates(start, destination, base_routes,
 
 def generate_shortcut_candidates(start, destination, hybrid_routes,
                                  pixels_per_mm, collision_checker=None,
-                                 min_tracking_mm=80.0, max_shortcuts=240):
+                                 min_tracking_mm=80.0, max_shortcuts=240,
+                                 cancel=None):
     """Leave a tracked route early, then finish with a direct movement.
 
     Only shortcuts AFTER useful tracking; keep original candidate intact.
@@ -410,6 +486,7 @@ def generate_shortcut_candidates(start, destination, hybrid_routes,
     """
     results, seen = [], set()
     for original in hybrid_routes:
+        _check_cancel(cancel)
         prefix = []
         pose = start
         tracking_mm = 0.0
@@ -432,13 +509,78 @@ def generate_shortcut_candidates(start, destination, hybrid_routes,
     return results
 
 
+def generate_tracked_corner_candidates(start, destination, tracked_routes,
+                                       pixels_per_mm, collision_checker=None,
+                                       min_tracking_mm=100.0,
+                                       max_results=80, cancel=None):
+    """Depart from a real tracked prefix via ONE orthogonal turn to the target.
+
+    This is deliberately different from straight-corner *acquisition*: a graph
+    route is not required to track its next graph edge just because it exists.
+    Drive along the current tracked heading to the target's perpendicular,
+    turn exactly +/-90 degrees, then drive to the requested position. This
+    avoids the diagonal/awkward-turn acquisition sequence seen on the WRO mat.
+
+    All distances below are CHASSIS distances from the post-tracking pose,
+    which already accounts for the forward-mounted sensor and line side.
+    The original tracked routes are retained separately by the caller.
+    """
+    if pixels_per_mm <= 0:
+        raise ValueError('pixels_per_mm must be positive')
+    results, seen = [], set()
+    for original in tracked_routes:
+        _check_cancel(cancel)
+        prefix=[]
+        pose=start
+        tracked=0.0
+        for action in original:
+            prefix.append(action)
+            pose=calculate_end_pose(pose,(action,),pixels_per_mm)
+            if not isinstance(action,LineTrack):
+                continue
+            tracked += abs(action.distance)
+            if tracked < min_tracking_mm:
+                continue
+            theta=math.radians(pose.heading)
+            fwd=(math.cos(theta),math.sin(theta))
+            right=(-math.sin(theta),math.cos(theta))
+            dx=(destination[0]-pose.x)/pixels_per_mm
+            dy=(destination[1]-pose.y)/pixels_per_mm
+            along=dx*fwd[0]+dy*fwd[1]
+            across=dx*right[0]+dy*right[1]
+            # We need a forward continuation or a short reversible correction;
+            # do not backtrack far after a long tracking run.
+            if along < -12.0 or abs(across)<10.0:
+                continue
+            departure=[]
+            if abs(along)>=0.5:
+                departure.append(Drive(float(along)))
+            departure.append(Turn(90.0 if across>0 else -90.0))
+            departure.append(Drive(float(abs(across))))
+            candidate=simplify_actions(tuple(prefix)+tuple(departure))
+            if candidate in seen or candidate == tuple(original):
+                continue
+            end=calculate_end_pose(start,candidate,pixels_per_mm)
+            if math.dist((end.x,end.y),destination)>0.5*pixels_per_mm:
+                continue
+            # Full-route collision validation, not merely checking the new tail.
+            if collision_checker is not None and collision_checker.check_route(
+                    start,candidate) is not None:
+                continue
+            seen.add(candidate)
+            results.append(candidate)
+            if len(results)>=max_results:
+                return results
+    return results
+
+
 def generate_opportunistic_track_candidates(start, destination, graph, robot,
                                             collision_checker=None,
                                             line_width_mm=20.0,
                                             edge_validator=None,
                                             min_track_mm=110.0,
                                             max_sections=36,
-                                            max_results=120):
+                                            max_results=120, cancel=None):
     """Use a useful straight *section* of a line, without following graph detours.
 
     Samples entry/exit points on individual straight graph edges, including
@@ -456,6 +598,7 @@ def generate_opportunistic_track_candidates(start, destination, graph, robot,
         return []
     sections = []
     for edge in graph.edges:
+        _check_cancel(cancel)
         if len(edge.points) < 2:
             continue
         a, b = edge.points[0], edge.points[-1]
@@ -494,6 +637,7 @@ def generate_opportunistic_track_candidates(start, destination, graph, robot,
     seen_sections=set()
     results, seen_actions=[],set()
     for _,a,b in sections:
+        _check_cancel(cancel)
         key=(round(a[0],1),round(a[1],1),round(b[0],1),round(b[1],1))
         if key in seen_sections:
             continue
@@ -646,7 +790,7 @@ def generate_intersection_tracking_candidates(start, destination, graph, robot,
                                                line_width_mm=20.0,
                                                edge_validator=None,
                                                min_track_mm=100.0,
-                                               max_results=80):
+                                               max_results=80, cancel=None):
     """Track a straight line to a graph-verified junction, entering mid-line.
 
     Unlike earlier versions, the robot does not have to acquire the line near
@@ -660,6 +804,7 @@ def generate_intersection_tracking_candidates(start, destination, graph, robot,
     result, seen = [], set()
     sections = []
     for edge in graph.edges:
+        _check_cancel(cancel)
         if len(edge.points) < 2:
             continue
         a, b = edge.points[0], edge.points[-1]
@@ -686,6 +831,7 @@ def generate_intersection_tracking_candidates(start, destination, graph, robot,
                 sections.append((score, entry_point, v))
     sections.sort(key=lambda s: s[0])
     for _, a, b in sections[:max_results * 8]:
+        _check_cancel(cancel)
         for leg, track_action in _track_legs_for_section(
                 a, b, robot, scale, line_width_mm, True):
             if leg.distance_mm < min_track_mm or not _validate_junction_leg(
@@ -712,12 +858,134 @@ def generate_intersection_tracking_candidates(start, destination, graph, robot,
                         return result
     return result
 
+def build_straight_track_corridors(graph, angle_tolerance_deg=3.0,
+                                   deviation_tolerance_mm=4.0,
+                                   min_length_mm=60.0, cancel=None):
+    """Merge consecutive straight graph edges into maximal track corridors.
+
+    A branch node does not automatically end a corridor: an unambiguous
+    collinear continuation can pass through it. No graph edges are mutated.
+    ``interior_junctions`` lists physical graph branches encountered INSIDE
+    the run; these are important for interpreting intersection-stop commands.
+    Returned items are (start_point, end_point, end_node_id,
+                        interior_junctions, length_mm).
+    This is geometric only; sensor/raster and collision validity are checked
+    by the caller. Curved edge chords are never silently straightened.
+    """
+    scale = graph.pixels_per_mm
+    if scale <= 0:
+        raise ValueError('pixels_per_mm must be positive')
+    cosine_limit = math.cos(math.radians(angle_tolerance_deg))
+    degree_junctions = junction_node_ids(graph)
+    geom = {}
+    incident = {node: [] for node in graph.nodes}
+    for index, edge in enumerate(graph.edges):
+        _check_cancel(cancel)
+        if len(edge.points) < 2 or edge.start == edge.end:
+            continue
+        a, b = edge.points[0], edge.points[-1]
+        length = math.dist(a, b)
+        if length <= 1e-6:
+            continue
+        if max(math.dist(point, closest_point_on_segment(point, a, b))
+               for point in edge.points) > deviation_tolerance_mm * scale:
+            continue
+        if polyline_length(edge.points) > length + deviation_tolerance_mm * scale:
+            continue
+        geom[index] = (tuple(a), tuple(b), edge.start, edge.end)
+        incident.setdefault(edge.start, []).append(index)
+        incident.setdefault(edge.end, []).append(index)
+
+    def other_node(index, node):
+        a, b, start_id, end_id = geom[index]
+        return end_id if node == start_id else start_id
+
+    def outward_vector(index, node):
+        a, b, start_id, end_id = geom[index]
+        return ((b[0]-a[0], b[1]-a[1]) if node == start_id
+                else (a[0]-b[0], a[1]-b[1]))
+
+    def continuation(index, node):
+        incoming_out = outward_vector(index, node)
+        matches = []
+        for next_idx in incident.get(node, ()):
+            if next_idx == index or next_idx not in geom:
+                continue
+            other_out = outward_vector(next_idx, node)
+            lengths = math.hypot(*incoming_out) * math.hypot(*other_out)
+            if lengths < 1e-9:
+                continue
+            alignment = -(incoming_out[0]*other_out[0]
+                          + incoming_out[1]*other_out[1]) / lengths
+            if alignment >= cosine_limit:
+                matches.append(next_idx)
+        # Ambiguous parallel continuations should not be joined arbitrarily.
+        return matches[0] if len(matches) == 1 else None
+
+    seen = set()
+    corridors = []
+    for index in geom:
+        _check_cancel(cancel)
+        if index in seen:
+            continue
+        a, b, left, right = geom[index]
+        chain = [index]
+        endpoints = [left, right]
+        for at_start in (True, False):
+            while True:
+                _check_cancel(cancel)
+                current = chain[0] if at_start else chain[-1]
+                node = endpoints[0] if at_start else endpoints[-1]
+                nxt = continuation(current, node)
+                if nxt is None or nxt in seen or nxt in chain:
+                    break
+                # Require the continuation to be reciprocal: disallow
+                # asymmetric decisions where several edges meet collinearly.
+                if continuation(nxt, node) != current:
+                    break
+                if at_start:
+                    chain.insert(0, nxt)
+                    endpoints[0] = other_node(nxt, node)
+                else:
+                    chain.append(nxt)
+                    endpoints[-1] = other_node(nxt, node)
+        seen.update(chain)
+        if len(chain) < 2:
+            continue  # Existing single-edge routes handle this case.
+        first = geom[chain[0]]
+        last = geom[chain[-1]]
+        p = first[0] if first[2] == endpoints[0] else first[1]
+        q = last[0] if last[2] == endpoints[-1] else last[1]
+        chord = math.dist(p, q)
+        if chord / scale < min_length_mm:
+            continue
+        # An apparently aligned walk can still drift. Check all endpoints
+        # against the final chord instead of assuming local alignment suffices.
+        if any(math.dist(point, closest_point_on_segment(point, p, q)) >
+               deviation_tolerance_mm * scale
+               for idx in chain for point in geom[idx][:2]):
+            continue
+        length = sum(math.dist(geom[idx][0], geom[idx][1])
+                     for idx in chain)
+        if abs(length - chord) > deviation_tolerance_mm * scale:
+            continue
+        internal_nodes = set()
+        node = endpoints[0]
+        for idx in chain[:-1]:
+            node = other_node(idx, node)
+            if node in degree_junctions:
+                internal_nodes.add(node)
+        corridors.append((p, q, endpoints[-1], frozenset(internal_nodes),
+                          chord / scale))
+    return corridors
+
+
 def augment_route_with_tracking(start, actions, graph, robot,
                                 collision_checker=None,
                                 line_width_mm=20.0,
                                 edge_validator=None,
                                 min_track_mm=110.0,
-                                max_results=48):
+                                max_results=48, cancel=None, track_corridors=None):
     """Replace ONE Drive in an already-simple route with an optional line leg.
 
     Preserve its exact end position AND heading, hence preserve subsequent
@@ -726,9 +994,12 @@ def augment_route_with_tracking(start, actions, graph, robot,
     from sensor_geometry import generate_line_acquisition
     scale=graph.pixels_per_mm
     junctions=junction_node_ids(graph)
+    if track_corridors is None:
+        track_corridors = build_straight_track_corridors(graph, cancel=cancel)
     result=[];seen=set()
     pose=start
     for action_index, action in enumerate(actions):
+        _check_cancel(cancel)
         end=calculate_end_pose(pose,(action,),scale)
         if not isinstance(action,Drive) or abs(action.distance)<min_track_mm:
             pose=end;continue
@@ -737,35 +1008,49 @@ def augment_route_with_tracking(start, actions, graph, robot,
         if length<1e-6:pose=end;continue
         ux,uy=ax/length,ay/length
         options=[]
+        # First consider long continuous corridors, then retain the original
+        # edge-level search as a fallback (especially across junctions whose
+        # raster image makes a single continuous tracking run invalid).
+        sections = []
+        for p,q,end_node,through,_ in track_corridors:
+            sections.append((p,q,end_node,bool(through)))
+            # An intermediate junction rules out a sensor stop at the far end
+            # in either direction; the nominal LineTrack remains possible.
+            sections.append((q,p,None,bool(through)))
         for edge in graph.edges:
-            if len(edge.points)<2:continue
-            for u,v,end_node in ((edge.points[0],edge.points[-1],edge.end),
-                                 (edge.points[-1],edge.points[0],edge.start)):
-                bx,by=v[0]-u[0],v[1]-u[1]; bl=math.hypot(bx,by)
-                if bl<max(100.0,min_track_mm)*scale:continue
-                cosine=(ux*bx+uy*by)/bl
-                if cosine<math.cos(math.radians(9)):continue
-                if max(math.dist(p,closest_point_on_segment(p,u,v)) for p in edge.points)>4*scale:continue
-                # Signed position of each track endpoint along the original Drive.
-                tu=((u[0]-a0[0])*ux+(u[1]-a0[1])*uy)/length
-                tv=((v[0]-a0[0])*ux+(v[1]-a0[1])*uy)/length
-                enter=max(0.0,tu); leave=min(1.0,tv)
-                if leave<=enter:continue
-                # The track should be close to the base corridor; offset due
-                # to the light sensor can be significant but should be bounded.
-                cross=abs((u[0]-a0[0])*uy-(u[1]-a0[1])*ux)/scale
-                if cross>120:continue
-                s=max(0,(enter-tu)*length/bl)
-                t=min(1,(leave-tu)*length/bl)
-                if t<=s:continue
-                p=(u[0]+s*bx,u[1]+s*by)
-                q=(u[0]+t*bx,u[1]+t*by)
-                if math.dist(p,q)/scale<min_track_mm+25:continue
-                true_junction=end_node in junctions and abs(t-1)<1e-6
-                score=(math.dist(a0,p)+math.dist(q,a1))/scale+cross*.3
-                options.append((score,p,q,true_junction))
-        options.sort(key=lambda z:z[0]); keys=set()
-        for _,p,q,is_junction in options[:20]:
+            if len(edge.points) < 2:
+                continue
+            sections.append((edge.points[0], edge.points[-1], edge.end, False))
+            sections.append((edge.points[-1], edge.points[0], edge.start, False))
+        for u,v,finish_node,has_internal_junction in sections:
+            _check_cancel(cancel)
+            bx,by=v[0]-u[0],v[1]-u[1]; bl=math.hypot(bx,by)
+            if bl<max(100.0,min_track_mm)*scale:continue
+            cosine=(ux*bx+uy*by)/bl
+            if cosine<math.cos(math.radians(9)):continue
+            # Signed position of each track endpoint along the original Drive.
+            tu=((u[0]-a0[0])*ux+(u[1]-a0[1])*uy)/length
+            tv=((v[0]-a0[0])*ux+(v[1]-a0[1])*uy)/length
+            enter=max(0.0,tu); leave=min(1.0,tv)
+            if leave<=enter:continue
+            # The track should be close to the base corridor; offset due
+            # to the light sensor can be significant but should be bounded.
+            cross=abs((u[0]-a0[0])*uy-(u[1]-a0[1])*ux)/scale
+            if cross>120:continue
+            s=max(0,(enter-tu)*length/bl)
+            t=min(1,(leave-tu)*length/bl)
+            if t<=s:continue
+            p=(u[0]+s*bx,u[1]+s*by)
+            q=(u[0]+t*bx,u[1]+t*by)
+            if math.dist(p,q)/scale<min_track_mm+25:continue
+            true_junction=(not has_internal_junction and
+                           finish_node in junctions and abs(t-1)<1e-6)
+            score=(math.dist(a0,p)+math.dist(q,a1))/scale+cross*.3
+            # Prefer an extended useful corridor where geometric approach
+            # costs are comparable, but never let length trump feasibility.
+            options.append((score,p,q,true_junction))
+        options.sort(key=lambda z:(z[0], -math.dist(z[1],z[2]))); keys=set()
+        for _,p,q,is_junction in options[:30]:
             key=tuple(round(v,1) for v in (*p,*q))+(is_junction,)
             if key in keys:continue
             keys.add(key)
@@ -802,17 +1087,29 @@ def generate_navigation_alternatives(start, destination, robot, pixels_per_mm,
                                      max_pairs=60, min_track_mm=40.0,
                                      prefer_line_tracking=True, line_preference_s=1.8,
                                      use_uncertainty=False, uncertainty_weight_s=1.0,
-                                     position_tolerance_mm=20.0, heading_tolerance_deg=2.0,
+                                     position_tolerance_mm=20.0,
+                                     heading_tolerance_deg=2.0,
+                                     search_mode='two_stage', cancel=None,
                                      **hybrid_options):
-    """Return feasible, labelled alternatives for the GUI; no fake diversity.
+    """Two-stage geometry-first planner, retaining a bounded graph fallback.
 
-    Categories include Forward, Reverse, L-shaped, Detour, Hybrid, Shortcut, and Line-augmented.
-    The ranking remains time-only until the user's new cost model is added.
+    Stage 1: candidate geometric routes (direct, reverse, doglegs, detours).
+    Stage 2: augment a *diverse subset* with nearby sensor-based tracking.
+    Graph routes remain fallback options, rather than dominating all searches.
+
+    ``search_mode='legacy'`` gives the broader previous candidate families.
+    A cooperative cancellation callback may raise SearchCancelled between
+    expensive operations. All returned routes have the usual collision checks.
     """
-    if graph is not None and not math.isclose(pixels_per_mm, graph.pixels_per_mm, rel_tol=1e-9):
+    if search_mode not in ('two_stage', 'legacy'):
+        raise ValueError('Unknown search_mode')
+    if graph is not None and not math.isclose(
+            pixels_per_mm, graph.pixels_per_mm, rel_tol=1e-9):
         raise ValueError('Planner and graph scales must match')
+    _check_cancel(cancel)
     alternatives, seen = [], set()
     def add(actions, label):
+        _check_cancel(cancel)
         actions = simplify_actions(actions)
         if actions in seen:
             return
@@ -821,76 +1118,114 @@ def generate_navigation_alternatives(start, destination, robot, pixels_per_mm,
             return
         alternatives.append((label, actions))
 
+    # Stage 1: route geometry without making a line-following decision.
     for direct in generate_direct_candidates(start, destination, pixels_per_mm):
-        label = 'Reverse' if any(isinstance(a, Drive) and a.distance < 0 for a in direct) else 'Forward'
-        add(direct, label)
-    for route in generate_l_shaped_candidates(start, destination, pixels_per_mm, collision_checker):
-        add(route, 'L-shaped')
-    # Detours are never contingent on the hybrid generator failing.
+        label = 'Reverse' if any(isinstance(a,Drive) and a.distance < 0 for a in direct) else 'Forward'
+        add(direct,label)
+    for route in generate_l_shaped_candidates(start,destination,pixels_per_mm,collision_checker):
+        add(route,'L-shaped')
     if collision_checker is not None:
-        for route in generate_detour_candidates(start, destination, pixels_per_mm, collision_checker):
-            add(route, 'Detour')
+        for route in generate_detour_candidates(
+                start,destination,pixels_per_mm,collision_checker,
+                max_waypoints=16 if search_mode=='two_stage' else 24,
+                max_pair_tests=24 if search_mode=='two_stage' else 48,
+                cancel=cancel):
+            add(route,'Detour')
+
+    simple_routes = [(label,actions) for label,actions in alternatives
+                     if label in ('Forward','Reverse','L-shaped','Detour')]
+    seeds = select_geometric_seeds(start,simple_routes,robot,pixels_per_mm,
+                                   max_seeds=8 if max_pairs<=60 else 12)
     if graph is not None:
-        # Augment the SIMPLE geometric routes rather than forcing the graph to
-        # dictate every physical movement; keep the originals alongside them.
-        simple_routes = [actions for label,actions in alternatives
-                         if label in ('Forward','Reverse','L-shaped','Detour')]
-        for base in sorted(simple_routes, key=lambda r: estimate_execution_time(r,robot))[:8]:
+        width=hybrid_options.get('line_width_mm',20.0)
+        edge_validator=hybrid_options.get('edge_validator')
+        # Stage 2: merge collinear graph segments once, then augment routes.
+        track_corridors = build_straight_track_corridors(graph, cancel=cancel)
+        for label,base in seeds:
+            _check_cancel(cancel)
             for route in augment_route_with_tracking(
-                start,base,graph,robot,collision_checker=collision_checker,
-                line_width_mm=hybrid_options.get('line_width_mm',20.0),
-                edge_validator=hybrid_options.get('edge_validator'),
-                min_track_mm=max(100.0,min_track_mm), max_results=12):
+                    start,base,graph,robot,collision_checker=collision_checker,
+                    line_width_mm=width, edge_validator=edge_validator,
+                    min_track_mm=max(100.0,min_track_mm),
+                    max_results=8 if search_mode=='two_stage' else 12,
+                    cancel=cancel, track_corridors=track_corridors):
                 add(route,'Line-augmented')
-        # Generate nominal *intersection-stopping* alternatives independently.
-        for route in generate_intersection_tracking_candidates(
+
+        # Junctions are useful off-route landmarks. Limit their exploration
+        # when ordinary geometry is already feasible, rather than spending
+        # the same budget regardless of destination difficulty.
+        extras = (20 if simple_routes else 55) if search_mode=='two_stage' else 80
+        junctions = generate_intersection_tracking_candidates(
             start,destination,graph,robot,collision_checker=collision_checker,
-            line_width_mm=hybrid_options.get('line_width_mm',20.0),
-            edge_validator=hybrid_options.get('edge_validator'),
-            min_track_mm=max(100.0,min_track_mm)):
+            line_width_mm=width,edge_validator=edge_validator,
+            min_track_mm=max(100.0,min_track_mm),max_results=extras,
+            cancel=cancel)
+        for route in junctions:
             add(route,'Intersection track')
-        # The junction does not force an immediate diagonal departure.
-        # Generate the practical alternative: drive further along the current
-        # axis, turn once at a convenient corner, then approach the target.
-        landmark_routes = [actions for label, actions in alternatives
-                           if label in ('Line-augmented', 'Intersection track')
-                           and any(isinstance(a, TrackToIntersection) for a in actions)]
+        landmark_routes=[actions for label,actions in alternatives
+                         if label in ('Line-augmented','Intersection track')
+                         and any(isinstance(a,TrackToIntersection) for a in actions)]
         for route in generate_junction_corner_candidates(
-                start, destination, landmark_routes, pixels_per_mm,
-                collision_checker=collision_checker, max_results=160):
-            add(route, 'Junction corner')
-        # Generate useful single-line sections before exploring full network paths.
-        # This avoids an over-reliance on graph junctions and offers simple routes.
+                start,destination,landmark_routes,pixels_per_mm,
+                collision_checker=collision_checker,
+                max_results=36 if search_mode=='two_stage' else 160,
+                cancel=cancel):
+            add(route,'Junction corner')
+
+        # Single continuous opportunistic lines can sometimes beat the
+        # geometric augmentation, so preserve a modest independent search.
         for route in generate_opportunistic_track_candidates(
-            start, destination, graph, robot, collision_checker=collision_checker,
-            line_width_mm=hybrid_options.get('line_width_mm', 20.0),
-            edge_validator=hybrid_options.get('edge_validator'),
-            min_track_mm=max(110.0, min_track_mm)):
-            add(route, 'Opportunistic track')
-        # Geometry FIRST, optional tracking SECOND. A deep graph search is
-        # expensive and typically only worthwhile if simpler routes fail.
-        # Keep a bounded graph fallback even for simple destinations to avoid
-        # losing useful lines that are not near the direct path.
-        has_simple = bool(simple_routes)
-        if has_simple:
-            graph_budget = min(max_pairs, 12 if max_pairs <= 30 else
-                               24 if max_pairs <= 60 else 48)
+                start,destination,graph,robot,collision_checker=collision_checker,
+                line_width_mm=width,edge_validator=edge_validator,
+                min_track_mm=max(110.0,min_track_mm),
+                max_sections=12 if search_mode=='two_stage' else 36,
+                max_results=24 if search_mode=='two_stage' else 120,
+                cancel=cancel):
+            add(route,'Opportunistic track')
+
+        # Fallback graph search. Even with a good geometric route, keep a
+        # small number of graph alternatives for comparisons and obstacles.
+        # A larger budget only applies when no geometric route is feasible.
+        if search_mode=='legacy':
+            graph_budget=(min(max_pairs,12 if max_pairs<=30 else
+                              24 if max_pairs<=60 else 48)
+                          if simple_routes else max_pairs)
         else:
-            graph_budget = max_pairs
-        hybrid = generate_hybrid_candidates(
-            start, destination, graph, robot,
-            max_pairs=graph_budget, min_track_mm=min_track_mm,
-            collision_checker=collision_checker, **hybrid_options)
+            graph_budget=(min(max_pairs,6 if max_pairs<=30 else
+                              10 if max_pairs<=60 else 18)
+                          if simple_routes else max_pairs)
+        hybrid=generate_hybrid_candidates(
+            start,destination,graph,robot,max_pairs=graph_budget,
+            min_track_mm=min_track_mm,collision_checker=collision_checker,
+            cancel=cancel,**hybrid_options)
         for route in hybrid:
-            add(route, 'Hybrid')
-        for route in generate_shortcut_candidates(start, destination, hybrid,
-                                                  pixels_per_mm, collision_checker):
-            add(route, 'Shortcut')
+            add(route,'Hybrid')
+        # Hybrid graph paths are NOT obliged to acquire the next edge.
+        # When a tracked prefix already points towards the target's corridor,
+        # finish by continuing straight and making one 90-degree turn.
+        # Also consider useful non-hybrid tracked prefixes (augmented routes).
+        corner_sources = (hybrid + [actions for label, actions in alternatives
+                                    if label in ('Line-augmented', 'Opportunistic track',
+                                                 'Intersection track')])
+        for route in generate_tracked_corner_candidates(
+                start, destination, corner_sources, pixels_per_mm,
+                collision_checker=collision_checker,
+                max_results=48 if search_mode=='two_stage' else 100,
+                cancel=cancel):
+            add(route, 'Track corner')
+        for route in generate_shortcut_candidates(
+                start,destination,hybrid,pixels_per_mm,collision_checker,
+                max_shortcuts=36 if search_mode=='two_stage' else 240,
+                cancel=cancel):
+            add(route,'Shortcut')
+
+    _check_cancel(cancel)
     alternatives.sort(key=lambda item: evaluate_candidate(
-        start, item[1], robot, pixels_per_mm,
+        start,item[1],robot,pixels_per_mm,
         prefer_line_tracking=prefer_line_tracking,
         line_preference_s=line_preference_s,
-        use_uncertainty=use_uncertainty, uncertainty_weight_s=uncertainty_weight_s,
+        use_uncertainty=use_uncertainty,
+        uncertainty_weight_s=uncertainty_weight_s,
         position_tolerance_mm=position_tolerance_mm,
         heading_tolerance_deg=heading_tolerance_deg))
     return alternatives
@@ -1124,7 +1459,7 @@ def _hybrid_pair_shortlist(pairs, max_pairs):
 def generate_hybrid_candidates(start, destination, graph, robot, max_pairs=60,
                                min_track_mm=40.0, sensor_aware=None,
                                line_width_mm=20.0, edge_validator=None,
-                               collision_checker=None, beam_width=4):
+                               collision_checker=None, beam_width=4, cancel=None):
     """Hybrid routes with interior line acquisition and bounded pair search.
 
     Generate entry/exit points along edges, not just graph nodes. Besides
@@ -1173,6 +1508,7 @@ def generate_hybrid_candidates(start, destination, graph, robot, max_pairs=60,
     exits = shortlist(exits, destination, limit)
     pairs = []
     for entry in entries:
+        _check_cancel(cancel)
         for exit in exits:
             tracking_lower_bound = math.dist(entry.point, exit.point)
             if tracking_lower_bound / scale < min_track_mm:
@@ -1184,6 +1520,7 @@ def generate_hybrid_candidates(start, destination, graph, robot, max_pairs=60,
 
     candidates, seen = [], set()
     for _, entry, exit in _hybrid_pair_shortlist(pairs, max_pairs):
+        _check_cancel(cancel)
         try:
             route = find_track_route(entry, exit, graph)
             if not route:
@@ -1194,7 +1531,7 @@ def generate_hybrid_candidates(start, destination, graph, robot, max_pairs=60,
                 if sensor_aware:
                     options = sensor_aware_route_candidates(
                         start, destination, path, robot, scale, line_width_mm,
-                        edge_validator, collision_checker, beam_width, min_track_mm)
+                        edge_validator, collision_checker, beam_width, min_track_mm, cancel=cancel)
                 else:
                     options = []
                     for approach in generate_direct_candidates(
@@ -1217,13 +1554,63 @@ def generate_hybrid_candidates(start, destination, graph, robot, max_pairs=60,
     return candidates
 
 
-def sensor_aware_route_candidates(start, destination, route, robot, scale, line_width_mm=20, edge_validator=None, collision_checker=None, beam_width=4, min_track_mm=40):
+def generate_straight_corner_acquisition(start, target, pixels_per_mm,
+                                         angle_tolerance_deg=17.0,
+                                         max_detour_mm=100.0,
+                                         max_length_ratio=1.45):
+    """Join the next tracking leg via a straight extension and one near-90 turn.
+
+    Instead of turning diagonally towards the NEXT graph edge's starting point,
+    extend the CURRENT robot heading to the crossing with the line through the
+    next tracking pose, turn once, and drive onto the next sensor edge.
+
+    This is an extra geometric candidate, not permission to run outside the
+    mat or through a wall; callers validate the entire manoeuvre. Target is
+    the CHASSIS tracking pose (including sensor offset), not the image centreline.
+    The first drive is forward; the second may reverse only if it is a short
+    alignment correction. Neither a fake graph edge nor a discontinuous track
+    segment is introduced.
+    """
+    if pixels_per_mm <= 0:
+        raise ValueError('pixels_per_mm must be positive')
+    turn = normalize_angle(target.heading - start.heading)
+    if abs(abs(turn) - 90.0) > angle_tolerance_deg:
+        return []
+    a = math.radians(start.heading)
+    b = math.radians(target.heading)
+    ux, uy = math.cos(a), math.sin(a)
+    vx, vy = math.cos(b), math.sin(b)
+    dx, dy = (target.x-start.x)/pixels_per_mm, (target.y-start.y)/pixels_per_mm
+    cross = ux * vy - uy * vx
+    if abs(cross) < 1e-6:
+        return []
+    # (target - start) = forward_mm * current_axis + after_turn_mm * next_axis
+    forward_mm = (dx*vy-dy*vx) / cross
+    after_turn_mm = (ux*dy-uy*dx) / cross
+    if forward_mm < 8.0 or after_turn_mm < -12.0:
+        return []
+    direct_mm = math.hypot(dx,dy)
+    if forward_mm + abs(after_turn_mm) > direct_mm * max_length_ratio + max_detour_mm:
+        return []
+    result = [Drive(forward_mm), Turn(turn)]
+    if abs(after_turn_mm) >= 0.5:
+        result.append(Drive(after_turn_mm))
+    result = simplify_actions(result)
+    end = calculate_end_pose(start,result,pixels_per_mm)
+    if math.dist((end.x,end.y),(target.x,target.y)) > 1e-5 * pixels_per_mm:
+        return []
+    if abs(normalize_angle(end.heading-target.heading)) > 1e-5:
+        return []
+    return [result]
+
+
+def sensor_aware_route_candidates(start, destination, route, robot, scale, line_width_mm=20, edge_validator=None, collision_checker=None, beam_width=4, min_track_mm=40, cancel=None):
     """Build both edge sides per leg; retain a bounded beam of feasible prefixes.
     Pose acquisition and corner transitions are nominal dead reckoning.
     """
     from sensor_geometry import generate_tracking_poses, generate_line_acquisition
     if beam_width < 1: raise ValueError('beam_width must be positive')
-    beam = [((), start, 0.0)]
+    beam = [((), start, 0.0, False)]
     # Merge successive collinear graph edges into a single tracking leg.
     # A graph junction does not necessarily require a physical stop or turn.
     spans = []
@@ -1249,30 +1636,51 @@ def sensor_aware_route_candidates(start, destination, route, robot, scale, line_
                     spans[-1]=(prev_a,b)
                     continue
         spans.append((a,b))
-    for a,b in spans:
+    for span_index,(a,b) in enumerate(spans):
+        _check_cancel(cancel)
         chord = math.dist(a,b)/scale
         if chord <= 1e-6:
             return []
         legs = generate_tracking_poses(a,b,robot,scale,line_width_mm)
+        # The graph's next edge starts at the intersection, but the robot can
+        # acquire this line later. Crucial when the sensor is mounted forward:
+        # insisting on the exact node start otherwise forces a diagonal or a
+        # backwards manoeuvre at an otherwise clean right-angle corner.
+        if span_index > 0 and chord >= 180:
+            ux,uy=(b[0]-a[0])/(chord*scale),(b[1]-a[1])/(chord*scale)
+            for advance_mm in (65.0, 110.0):
+                if chord-advance_mm < max(95.0,min_track_mm + 30.0):
+                    continue
+                mid=(a[0]+ux*advance_mm*scale,
+                     a[1]+uy*advance_mm*scale)
+                legs.extend(generate_tracking_poses(mid,b,robot,scale,line_width_mm))
         legs = [leg for leg in legs if edge_validator is None or edge_validator(leg)]
         # Very short graph edges often occur near corners. Skip tracking on them;
         # the next leg's approach bridges the gap using direct movements.
         if not legs:
             return []
         following = []
-        for prefix, pose, tracked in beam:
+        for prefix, pose, tracked, _ in beam:
             for leg in legs:
-                for approach in generate_line_acquisition(pose,leg.start,scale):
+                direct_approaches = generate_line_acquisition(pose,leg.start,scale)
+                corner_approaches = generate_straight_corner_acquisition(pose,leg.start,scale)
+                for approach, is_corner in ([(a,False) for a in direct_approaches] +
+                                            [(a,True) for a in corner_approaches]):
                     chunk = approach + (LineTrack(float(leg.distance_mm),side=leg.side),)
-                    if collision_checker is not None and collision_checker.check_route(pose,chunk):
+                    if collision_checker is not None and collision_checker.check_route(pose,chunk) is not None:
                         continue
                     end = calculate_end_pose(pose,chunk,scale)
-                    following.append((prefix+chunk,end,tracked+leg.distance_mm))
+                    following.append((prefix+chunk,end,tracked+leg.distance_mm,is_corner))
         if not following: return []
         following.sort(key=lambda item: estimate_execution_time(item[0],robot))
+        # Pure timing pruning used to discard every straight-then-90 candidate
+        # in favour of marginally shorter diagonal acquisitions. Keep a slot
+        # for one physically feasible corner manoeuvre when beam width allows.
         beam = following[:beam_width]
+        if beam_width > 1 and any(row[3] for row in following) and not any(row[3] for row in beam):
+            beam[-1] = next(row for row in following if row[3])
     result=[]
-    for prefix,pose,tracked in beam:
+    for prefix,pose,tracked,_ in beam:
         if tracked < min_track_mm: continue
         for departure in generate_direct_candidates(pose,destination,scale):
             if collision_checker is not None and collision_checker.check_route(pose,departure): continue
